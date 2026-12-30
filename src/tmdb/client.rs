@@ -43,6 +43,57 @@ pub struct TmdbDetails {
     pub seasons: Vec<TmdbSeasonInfo>,
 }
 
+/// Dados extras (`append_to_response`) usados para achar um título em alfabeto latino.
+#[derive(Deserialize, Default)]
+struct TitleExtras {
+    #[serde(default)]
+    origin_country: Vec<String>,
+    #[serde(default)]
+    translations: TranslationsRaw,
+    #[serde(default)]
+    alternative_titles: AlternativeTitlesRaw,
+}
+
+#[derive(Deserialize, Default)]
+struct TranslationsRaw {
+    #[serde(default)]
+    translations: Vec<TranslationRaw>,
+}
+
+#[derive(Deserialize)]
+struct TranslationRaw {
+    #[serde(default)]
+    iso_639_1: String,
+    #[serde(default)]
+    iso_3166_1: String,
+    #[serde(default)]
+    data: TranslationDataRaw,
+}
+
+#[derive(Deserialize, Default)]
+struct TranslationDataRaw {
+    /// `title` em filmes, `name` em séries.
+    #[serde(default, alias = "name")]
+    title: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct AlternativeTitlesRaw {
+    /// `titles` em filmes, `results` em séries.
+    #[serde(default, alias = "results")]
+    titles: Vec<AlternativeTitleRaw>,
+}
+
+#[derive(Deserialize)]
+struct AlternativeTitleRaw {
+    #[serde(default)]
+    iso_3166_1: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default, rename = "type")]
+    kind: Option<String>,
+}
+
 #[derive(Deserialize)]
 struct GenreRaw {
     name: String,
@@ -72,6 +123,8 @@ struct MovieResult {
     runtime: Option<u32>,
     #[serde(default)]
     genres: Vec<GenreRaw>,
+    #[serde(flatten)]
+    extras: TitleExtras,
 }
 
 #[derive(Deserialize)]
@@ -113,6 +166,8 @@ struct TvDetailsResp {
     genres: Vec<GenreRaw>,
     #[serde(default)]
     seasons: Vec<TvSeasonRaw>,
+    #[serde(flatten)]
+    extras: TitleExtras,
 }
 
 #[derive(Deserialize)]
@@ -228,12 +283,17 @@ impl TmdbClient {
         match category {
             Category::Movie => {
                 let url = format!("https://api.themoviedb.org/3/movie/{id}");
-                let req = self.http.get(url).query(&[("language", "pt-BR")]);
+                let req = self.http.get(url).query(&[
+                    ("language", "pt-BR"),
+                    ("append_to_response", "translations,alternative_titles"),
+                ]);
                 let resp = self.apply_auth(req).send().await?;
                 if !resp.status().is_success() {
                     bail!("TMDB movie/{id} retornou HTTP {}", resp.status());
                 }
                 let m: MovieResult = resp.json().await?;
+                let (title_pt_br, title_original) =
+                    latinize_titles(m.title, m.original_title, &m.extras);
                 let poster = match m.poster_path.as_deref() {
                     Some(p) if !p.is_empty() => self.fetch_poster(p).await.ok(),
                     _ => None,
@@ -246,8 +306,8 @@ impl TmdbClient {
 
                 Ok(TmdbDetails {
                     id: m.id,
-                    title_pt_br: m.title,
-                    title_original: m.original_title,
+                    title_pt_br,
+                    title_original,
                     year: extract_year(m.release_date.as_deref()),
                     category: Category::Movie,
                     overview: m.overview,
@@ -260,12 +320,17 @@ impl TmdbClient {
             }
             Category::Series => {
                 let url = format!("https://api.themoviedb.org/3/tv/{id}");
-                let req = self.http.get(url).query(&[("language", "pt-BR")]);
+                let req = self.http.get(url).query(&[
+                    ("language", "pt-BR"),
+                    ("append_to_response", "translations,alternative_titles"),
+                ]);
                 let resp = self.apply_auth(req).send().await?;
                 if !resp.status().is_success() {
                     bail!("TMDB tv/{id} retornou HTTP {}", resp.status());
                 }
                 let t: TvDetailsResp = resp.json().await?;
+                let (title_pt_br, title_original) =
+                    latinize_titles(t.name, t.original_name, &t.extras);
                 let poster = match t.poster_path.as_deref() {
                     Some(p) if !p.is_empty() => self.fetch_poster(p).await.ok(),
                     _ => None,
@@ -286,8 +351,8 @@ impl TmdbClient {
 
                 Ok(TmdbDetails {
                     id: t.id,
-                    title_pt_br: t.name,
-                    title_original: t.original_name,
+                    title_pt_br,
+                    title_original,
                     year: extract_year(t.first_air_date.as_deref()),
                     category: Category::Series,
                     overview: t.overview,
@@ -320,6 +385,79 @@ impl TmdbClient {
     }
 }
 
+/// Indica se o título tem letras fora do alfabeto latino (kanji, kana, hangul, cirílico...).
+fn has_non_latin_letters(title: &str) -> bool {
+    title.chars().any(|c| {
+        c.is_alphabetic()
+            && c >= '\u{0370}'
+            // Latim com diacríticos adicionais (ex: vietnamita) e símbolos como "Ⅱ" ou "™"
+            && !('\u{1E00}'..='\u{1EFF}').contains(&c)
+            && !('\u{2000}'..='\u{218F}').contains(&c)
+    })
+}
+
+/// Melhor título em alfabeto latino: inglês primeiro (EUA de preferência), depois romaji/romanizado.
+fn find_latin_title(extras: &TitleExtras) -> Option<String> {
+    let usable = |title: &str| {
+        let title = title.trim();
+        (!title.is_empty() && !has_non_latin_letters(title)).then(|| title.to_string())
+    };
+
+    let english = |only_us: bool| {
+        extras
+            .translations
+            .translations
+            .iter()
+            .filter(|t| t.iso_639_1 == "en" && (!only_us || t.iso_3166_1 == "US"))
+            .find_map(|t| usable(t.data.title.as_deref()?))
+    };
+    let alternatives = &extras.alternative_titles.titles;
+    let romanized = || {
+        alternatives
+            .iter()
+            .filter(|t| {
+                let kind = t.kind.as_deref().unwrap_or("").to_lowercase();
+                ["romaji", "romanji", "romaniz", "romanis", "pinyin"]
+                    .iter()
+                    .any(|k| kind.contains(k))
+            })
+            .find_map(|t| usable(&t.title))
+    };
+    // Muitos romajis são cadastrados sem tipo, apenas com o país de origem da obra
+    let from_origin_country = || {
+        alternatives
+            .iter()
+            .filter(|t| extras.origin_country.contains(&t.iso_3166_1))
+            .find_map(|t| usable(&t.title))
+    };
+
+    english(true)
+        .or_else(|| english(false))
+        .or_else(romanized)
+        .or_else(from_origin_country)
+}
+
+/// Evita kanji e outras escritas não latinas em `(título PT-BR, título original)`.
+/// Títulos já em alfabeto latino não são alterados.
+fn latinize_titles(pt_br: String, original: String, extras: &TitleExtras) -> (String, String) {
+    // Sem tradução PT-BR, o TMDB devolve o próprio título original no lugar dela
+    let pt_non_latin = has_non_latin_letters(&pt_br);
+    let original_non_latin = has_non_latin_letters(&original);
+    if !pt_non_latin && !original_non_latin {
+        return (pt_br, original);
+    }
+
+    match find_latin_title(extras) {
+        Some(latin) => (
+            if pt_non_latin { latin.clone() } else { pt_br },
+            if original_non_latin { latin } else { original },
+        ),
+        // Sem alternativa latina: usa só o título PT-BR, se ele servir
+        None if !pt_non_latin => (pt_br, String::new()),
+        None => (pt_br, original),
+    }
+}
+
 fn extract_year(date: Option<&str>) -> String {
     date.and_then(|d| d.get(0..4)).unwrap_or("").to_string()
 }
@@ -340,4 +478,80 @@ pub fn guess_search_query_from_name(raw_name: &str) -> String {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KANJI: &str = "バイオハザード：ディジェネレーション";
+
+    fn movie(translations: &str, alternatives: &str) -> (String, String) {
+        let json = format!(
+            r#"{{"id":1,"title":"Resident Evil: Degeneração","original_title":"{KANJI}",
+                "origin_country":["JP"],
+                "translations":{{"translations":[{translations}]}},
+                "alternative_titles":{{"titles":[{alternatives}]}}}}"#
+        );
+        let m: MovieResult = serde_json::from_str(&json).unwrap();
+        latinize_titles(m.title, m.original_title, &m.extras)
+    }
+
+    const ROMAJI: &str =
+        r#"{"iso_3166_1":"JP","title":"Baiohazado: Dijenereshon","type":"Romaji"}"#;
+
+    #[test]
+    fn test_english_title_preferred_over_romaji() {
+        let en = r#"{"iso_639_1":"en","iso_3166_1":"US","data":{"title":"Resident Evil: Degeneration"}}"#;
+        let (pt, original) = movie(en, ROMAJI);
+        assert_eq!(pt, "Resident Evil: Degeneração");
+        assert_eq!(original, "Resident Evil: Degeneration");
+    }
+
+    #[test]
+    fn test_romaji_used_without_english_title() {
+        let empty_en = r#"{"iso_639_1":"en","iso_3166_1":"US","data":{"title":""}}"#;
+        assert_eq!(movie(empty_en, ROMAJI).1, "Baiohazado: Dijenereshon");
+
+        let untyped = r#"{"iso_3166_1":"FR","title":"Dégénération","type":""},
+            {"iso_3166_1":"JP","title":"Baiohazado","type":""}"#;
+        assert_eq!(movie("", untyped).1, "Baiohazado");
+    }
+
+    #[test]
+    fn test_original_dropped_without_latin_title() {
+        let (pt, original) = movie("", "");
+        assert_eq!(pt, "Resident Evil: Degeneração");
+        assert_eq!(original, "");
+    }
+
+    #[test]
+    fn test_series_payload_and_missing_pt_br_title() {
+        let t: TvDetailsResp = serde_json::from_str(
+            r#"{"id":1,"name":"進撃の巨人","original_name":"進撃の巨人",
+                "translations":{"translations":[
+                    {"iso_639_1":"en","iso_3166_1":"US","data":{"name":"Attack on Titan"}}]},
+                "alternative_titles":{"results":[
+                    {"iso_3166_1":"JP","title":"Shingeki no Kyojin","type":"Romaji"}]}}"#,
+        )
+        .unwrap();
+        let (pt, original) = latinize_titles(t.name, t.original_name, &t.extras);
+        assert_eq!(pt, "Attack on Titan");
+        assert_eq!(original, "Attack on Titan");
+    }
+
+    #[test]
+    fn test_latin_titles_are_kept() {
+        for title in [
+            "Le Fabuleux Destin d'Amélie Poulain",
+            "WALL·E",
+            "Rocky Ⅱ",
+            "Bố Già",
+        ] {
+            assert!(!has_non_latin_letters(title), "{title}");
+        }
+        for title in [KANJI, "기생충", "Сталкер"] {
+            assert!(has_non_latin_letters(title), "{title}");
+        }
+    }
 }
