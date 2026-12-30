@@ -519,25 +519,90 @@ fn format_hms(secs: u64) -> String {
 /// Fonte bitmap 5x7 embutida (zero dependências externas, 100% cross-platform).
 fn draw_text(img: &mut RgbImage, x0: i32, y0: i32, text: &str, color: Rgb<u8>, scale: i32) {
     let mut x = x0;
+    for ch in text.chars().flat_map(char::to_uppercase) {
+        // Acento já decomposto (NFD, comum em nomes vindos do macOS): vai sobre a letra anterior.
+        if let Some((mark, row)) = mark_bitmap(ch) {
+            draw_bitmap(img, x - 6 * scale, y0 + row * scale, mark, color, scale);
+            continue;
+        }
+        let (base, mark) = split_accent(ch);
+        draw_bitmap(img, x, y0, &glyph_5x7(base), color, scale);
+        if let Some((mark, row)) = mark.and_then(mark_bitmap) {
+            draw_bitmap(img, x, y0 + row * scale, mark, color, scale);
+        }
+        x += 6 * scale;
+    }
+}
+
+fn draw_bitmap(img: &mut RgbImage, x0: i32, y0: i32, rows: &[u8], color: Rgb<u8>, scale: i32) {
     let (w, h) = img.dimensions();
-    for ch in text.chars() {
-        let glyph = glyph_5x7(ch.to_ascii_uppercase());
-        for (row, &bits) in glyph.iter().enumerate() {
-            for col in 0..5 {
-                if (bits >> (4 - col)) & 1 == 1 {
-                    for sy in 0..scale {
-                        for sx in 0..scale {
-                            let px = x + col * scale + sx;
-                            let py = y0 + (row as i32) * scale + sy;
-                            if px >= 0 && py >= 0 && (px as u32) < w && (py as u32) < h {
-                                img.put_pixel(px as u32, py as u32, color);
-                            }
+    for (row, &bits) in rows.iter().enumerate() {
+        for col in 0..5 {
+            if (bits >> (4 - col)) & 1 == 1 {
+                for sy in 0..scale {
+                    for sx in 0..scale {
+                        let px = x0 + col * scale + sx;
+                        let py = y0 + (row as i32) * scale + sy;
+                        if px >= 0 && py >= 0 && (px as u32) < w && (py as u32) < h {
+                            img.put_pixel(px as u32, py as u32, color);
                         }
                     }
                 }
             }
         }
-        x += 6 * scale;
+    }
+}
+
+/// Separa uma letra maiúscula acentuada em letra base + acento combinante Unicode.
+fn split_accent(c: char) -> (char, Option<char>) {
+    const GRAVE: char = '\u{300}';
+    const ACUTE: char = '\u{301}';
+    const CIRCUMFLEX: char = '\u{302}';
+    const TILDE: char = '\u{303}';
+    const DIAERESIS: char = '\u{308}';
+    const CEDILLA: char = '\u{327}';
+
+    let (base, mark) = match c {
+        'À' => ('A', GRAVE),
+        'Á' => ('A', ACUTE),
+        'Â' => ('A', CIRCUMFLEX),
+        'Ã' => ('A', TILDE),
+        'Ä' => ('A', DIAERESIS),
+        'Ç' => ('C', CEDILLA),
+        'È' => ('E', GRAVE),
+        'É' => ('E', ACUTE),
+        'Ê' => ('E', CIRCUMFLEX),
+        'Ë' => ('E', DIAERESIS),
+        'Ì' => ('I', GRAVE),
+        'Í' => ('I', ACUTE),
+        'Î' => ('I', CIRCUMFLEX),
+        'Ï' => ('I', DIAERESIS),
+        'Ñ' => ('N', TILDE),
+        'Ò' => ('O', GRAVE),
+        'Ó' => ('O', ACUTE),
+        'Ô' => ('O', CIRCUMFLEX),
+        'Õ' => ('O', TILDE),
+        'Ö' => ('O', DIAERESIS),
+        'Ù' => ('U', GRAVE),
+        'Ú' => ('U', ACUTE),
+        'Û' => ('U', CIRCUMFLEX),
+        'Ü' => ('U', DIAERESIS),
+        'Ý' => ('Y', ACUTE),
+        _ => return (c, None),
+    };
+    (base, Some(mark))
+}
+
+/// Bitmap do acento combinante e a linha onde começa em relação ao topo da letra.
+fn mark_bitmap(c: char) -> Option<(&'static [u8], i32)> {
+    match c {
+        '\u{300}' => Some((&[0x08, 0x04], -3)),
+        '\u{301}' => Some((&[0x02, 0x04], -3)),
+        '\u{302}' => Some((&[0x04, 0x0A], -3)),
+        '\u{303}' => Some((&[0x0D, 0x16], -3)),
+        '\u{308}' => Some((&[0x0A], -2)),
+        '\u{327}' => Some((&[0x04, 0x0C], 7)),
+        _ => None,
     }
 }
 
@@ -586,6 +651,10 @@ fn glyph_5x7(c: char) -> [u8; 7] {
         '(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
         ')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
         '/' => [0x01, 0x02, 0x04, 0x04, 0x08, 0x10, 0x00],
+        ',' => [0x00, 0x00, 0x00, 0x00, 0x0C, 0x04, 0x08],
+        '\'' | '’' => [0x04, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00],
+        '&' => [0x0C, 0x12, 0x14, 0x08, 0x15, 0x12, 0x0D],
+        '!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
         _ => [0x00; 7],
     }
 }
@@ -625,5 +694,25 @@ mod tests {
     fn test_db_to_rgb_bounds() {
         assert_eq!(db_to_rgb(-120.0), Rgb([0, 0, 4]));
         assert_eq!(db_to_rgb(0.0), Rgb([252, 255, 164]));
+    }
+
+    fn render(text: &str) -> RgbImage {
+        let mut img = RgbImage::new(700, 42);
+        draw_text(&mut img, 4, 14, text, Rgb([255, 255, 255]), 2);
+        img
+    }
+
+    #[test]
+    fn test_draw_text_accents() {
+        for c in "ÀÁÂÃÄÇÈÉÊËÌÍÎÏÑÒÓÔÕÖÙÚÛÜÝ".chars() {
+            let (base, mark) = split_accent(c);
+            let accented = render(&c.to_string());
+            assert!(mark.is_some(), "{c} sem acento");
+            assert_ne!(accented, render(&base.to_string()), "{c}");
+            // Minúscula e forma decomposta (NFD) geram o mesmo desenho.
+            assert_eq!(accented, render(&c.to_lowercase().to_string()), "{c}");
+            let nfd: String = [base, mark.unwrap()].iter().collect();
+            assert_eq!(accented, render(&nfd), "{c}");
+        }
     }
 }
