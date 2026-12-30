@@ -424,29 +424,88 @@ pub fn parse_api_upload_response(status: u16, body: &str) -> Result<UploadResult
     })
 }
 
-fn matches_title_or_tmdb(
-    haystack: &str,
-    title_pt_br: &str,
-    title_original: &str,
-    tmdb_id: &str,
-) -> bool {
-    let hay = haystack.to_ascii_lowercase();
-    let check = |needle: &str| {
-        let n = needle.trim().to_ascii_lowercase();
-        !n.is_empty() && hay.contains(&n)
-    };
-    check(title_pt_br)
-        || check(title_original)
-        || (!tmdb_id.trim().is_empty() && hay.contains(tmdb_id.trim()))
+/// Separa o texto em palavras minúsculas, guardando o separador que antecede cada uma.
+/// O último item tem palavra vazia e carrega o separador final.
+fn split_words(text: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let (mut sep, mut word) = (String::new(), String::new());
+    for c in text.chars().flat_map(char::to_lowercase) {
+        if c.is_alphanumeric() {
+            word.push(c);
+        } else {
+            if !word.is_empty() {
+                out.push((std::mem::take(&mut sep), std::mem::take(&mut word)));
+            }
+            sep.push(c);
+        }
+    }
+    if !word.is_empty() {
+        out.push((std::mem::take(&mut sep), word));
+    }
+    out.push((sep, String::new()));
+    out
 }
 
-fn is_likely_same(haystack: &str, codec_label: &str, source_label: &str) -> bool {
-    let hay = haystack.to_ascii_lowercase();
-    let codec_ok =
-        !codec_label.trim().is_empty() && hay.contains(&codec_label.to_ascii_lowercase());
-    let src_ok =
-        !source_label.trim().is_empty() && hay.contains(&source_label.to_ascii_lowercase());
-    codec_ok && src_ok
+/// Indica se a palavra encerra o título no nome oficial: ano, temporada (`S01`) ou codec.
+fn ends_title(word: &str) -> bool {
+    let all_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    word.is_empty()
+        || (word.len() == 4 && all_digits(word))
+        || word.strip_prefix('s').is_some_and(all_digits)
+        || matches!(
+            word,
+            "ac3" | "eac3" | "dts" | "truehd" | "aac" | "flac" | "pcm"
+        )
+}
+
+/// Procura o título no nome por palavras inteiras. Títulos de uma só palavra ("It", "Up")
+/// precisam ser o título completo, para não casar com "It Follows" ou "Step Up".
+fn contains_title(name: &str, title: &str) -> bool {
+    let name = split_words(name);
+    let mut title = split_words(title);
+    title.pop();
+    let n = title.len();
+    if n == 0 {
+        return false;
+    }
+    name.windows(n + 1).enumerate().any(|(i, w)| {
+        if !w.iter().zip(&title).all(|(a, b)| a.1 == b.1) {
+            return false;
+        }
+        if n > 1 {
+            return true;
+        }
+        let (before, (after, next)) = (&w[0].0, &w[n]);
+        let starts = i == 0 || before.contains(['(', '[', '/', '|']) || before.contains(" - ");
+        let ends = after.contains(['(', ')', '[', ']', '/', '|'])
+            || after.contains(" - ")
+            || ends_title(next);
+        starts && ends
+    })
+}
+
+fn matches_title(name: &str, title_pt_br: &str, title_original: &str) -> bool {
+    contains_title(name, title_pt_br) || contains_title(name, title_original)
+}
+
+/// Procura o codec sem confundir "AC3" com "EAC3" nem "DTS" com "DTS-HD MA".
+fn contains_codec(name_lower: &str, codec_label: &str) -> bool {
+    let codec = codec_label.trim().to_ascii_lowercase();
+    if codec.is_empty() {
+        return false;
+    }
+    name_lower.match_indices(&codec).any(|(i, _)| {
+        let starts_word = !name_lower[..i].ends_with(char::is_alphanumeric);
+        let rest = &name_lower[i + codec.len()..];
+        let is_dts_hd = codec == "dts" && (rest.starts_with("-hd") || rest.starts_with(" hd"));
+        starts_word && !is_dts_hd
+    })
+}
+
+fn is_likely_same(name: &str, codec_label: &str, source_label: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    let source = source_label.trim().to_ascii_lowercase();
+    contains_codec(&name, codec_label) && !source.is_empty() && name.contains(&source)
 }
 
 pub fn parse_pending_api_dupes(
@@ -477,7 +536,7 @@ pub fn parse_pending_api_dupes(
             .unwrap_or_default();
 
         let tmdb_match = !tmdb_id.trim().is_empty() && item_tmdb == tmdb_id.trim();
-        let title_match = matches_title_or_tmdb(name, title_pt_br, title_original, tmdb_id);
+        let title_match = matches_title(name, title_pt_br, title_original);
         if !tmdb_match && !title_match {
             continue;
         }
@@ -551,5 +610,84 @@ mod tests {
         let msg = format!("{err}");
         assert!(msg.contains("duplicate"));
         assert!(msg.contains("idêntica"));
+    }
+
+    #[test]
+    fn test_pending_dupes_ignore_tmdb_id_inside_name() {
+        // O TMDB #15 (Cidadão Kane) não pode casar com o "15" do ano 2015 no nome.
+        let json = serde_json::json!({"data": [
+            {"id": 1, "category": "Dublagem", "tmdb_id": 999, "name": "A Ameaça (The Harvest) 2015 EAC3 224 2.0 WEB-DL"},
+            {"id": 2, "category": "Dublagem", "name": "A Herdeira (Skammerens datter) 2015 EAC3 224 2.0 WEB-DL"},
+            {"id": 3, "category": "Dublagem", "tmdb_id": 15, "name": "Outro Nome 1941 EAC3 128 2.0 WEB-DL"},
+            {"id": 4, "category": "Dublagem", "name": "Cidadão Kane (Citizen Kane) 1941 EAC3 128 2.0 WEB-DL"}
+        ]});
+        let dupes = parse_pending_api_dupes(
+            &json,
+            "Cidadão Kane",
+            "Citizen Kane",
+            "15",
+            "EAC3",
+            "WEB-DL",
+        );
+        let ids: Vec<_> = dupes.iter().filter_map(|d| d.id.as_deref()).collect();
+        assert_eq!(ids, ["3", "4"]);
+        assert!(dupes.iter().all(|d| d.likely_same_release));
+    }
+
+    #[test]
+    fn test_title_match_uses_whole_titles() {
+        let hit = [
+            ("It (It) 2017 AC3 192 2.0 WEB-DL", "It"),
+            ("Up: Altas Aventuras (Up) 2009 AC3 192 2.0 DVD", "Up"),
+            ("Up 2009 AC3 192 2.0 DVD", "Up"),
+            ("Dark S01 2017 EAC3 640 5.1 WEB-DL", "Dark"),
+            ("Dark EAC3 640 5.1 WEB-DL", "Dark"),
+            ("1917 2019 EAC3 640 5.1 WEB-DL", "1917"),
+            ("ÉDEN (Eden) 2024 EAC3 640 5.1 WEB-DL", "Éden"),
+            (
+                "Agentes da S H I E L D S01 2013 AC3 DVD",
+                "Agentes da S.H.I.E.L.D.",
+            ),
+            (
+                "Birdman (ou A Inesperada Virtude) 2014 AC3",
+                "Birdman (ou A Inesperada Virtude)",
+            ),
+        ];
+        for (name, title) in hit {
+            assert!(
+                contains_title(name, title),
+                "{title:?} deveria casar com {name:?}"
+            );
+        }
+        let miss = [
+            ("Cidadão Kane (Citizen Kane) 1941 EAC3 128 2.0 WEB-DL", "It"),
+            ("Corrente do Mal (It Follows) 2014 AC3 192 2.0 WEB-DL", "It"),
+            ("Ela Dança, Eu Danço (Step Up) 2006 AC3 192 2.0 DVD", "Up"),
+            ("Filme (Movie) 1917 AAC 128 2.0 DVD", "1917"),
+            ("Qualquer Filme 2015 AC3 192 2.0 DVD", ""),
+            ("Qualquer Filme 2015 AC3 192 2.0 DVD", "..."),
+        ];
+        for (name, title) in miss {
+            assert!(
+                !contains_title(name, title),
+                "{title:?} não deveria casar com {name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_likely_same_distinguishes_codecs() {
+        let name = |codec: &str| format!("Filme (Movie) 2015 {codec} 640 5.1 Blu-ray");
+        for codec in crate::domain::models::AudioCodec::ALL {
+            for other in crate::domain::models::AudioCodec::ALL {
+                assert_eq!(
+                    is_likely_same(&name(other.title_label()), codec.title_label(), "Blu-ray"),
+                    codec == other,
+                    "{codec:?} x {other:?}"
+                );
+            }
+        }
+        assert!(!is_likely_same(&name("AC3"), "AC3", "WEB-DL"));
+        assert!(!is_likely_same(&name("AC3"), "", "Blu-ray"));
     }
 }
