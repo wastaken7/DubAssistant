@@ -15,9 +15,8 @@ const GITHUB_URL: &str = "https://github.com/wastaken7/DubAssistant";
 /// apenas no envio HTTP (sem exibir ou permitir edição na GUI).
 pub fn build_description_with_signature(user_description: &str) -> String {
     let version = env!("CARGO_PKG_VERSION");
-    let signature = format!(
-        "[right][url={GITHUB_URL}][size=4]Compartilhado com DubAssistant {version}[/size][/url][/right]"
-    );
+    let signature =
+        format!("[right][url={GITHUB_URL}][size=4]DubAssistant {version}[/size][/url][/right]");
     let trimmed = user_description.trim();
     if trimmed.is_empty() {
         signature
@@ -589,7 +588,7 @@ mod tests {
         assert!(with_body.starts_with(
             "Fonte: Blu-ray Remux\n\n[right][url=https://github.com/wastaken7/DubAssistant]"
         ));
-        assert!(with_body.contains("Compartilhado com DubAssistant"));
+        assert!(with_body.contains("[size=4]DubAssistant "));
 
         let empty = build_description_with_signature("   ");
         assert!(empty.starts_with("[right][url=https://github.com/wastaken7/DubAssistant]"));
